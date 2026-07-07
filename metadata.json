@@ -1,0 +1,6 @@
+{
+  "name": "Chess with Stockfish",
+  "description": "Play chess against Stockfish with variable difficulty, real-time board evaluation, move analysis, and game history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
