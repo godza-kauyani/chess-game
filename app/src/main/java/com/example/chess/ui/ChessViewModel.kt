@@ -17,6 +17,11 @@ import com.example.chess.model.ChessPiece
 import com.example.chess.model.GameStatus
 import com.example.chess.model.PieceColor
 import com.example.chess.model.PieceType
+import android.content.Intent
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.os.Bundle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
@@ -424,5 +429,280 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 activeGameId = null
             }
         }
+    }
+
+    // Speech/Voice Recognition States
+    var isListeningByVoice by mutableStateOf(false)
+        private set
+    var recognizedVoiceText by mutableStateOf("")
+        private set
+    var voiceStatusMessage by mutableStateOf("Tap the microphone to play with your voice!")
+        private set
+
+    private var speechRecognizer: SpeechRecognizer? = null
+
+    fun startListening() {
+        val context = getApplication<Application>()
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            voiceStatusMessage = "Voice recognition is not supported on this device."
+            return
+        }
+
+        // Clean up previous recognizer
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+
+        isListeningByVoice = true
+        recognizedVoiceText = ""
+        voiceStatusMessage = "Listening... Speak now!"
+
+        viewModelScope.launch(Dispatchers.Main) {
+            try {
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+                speechRecognizer = recognizer
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                }
+
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        voiceStatusMessage = "Ready! Say a move (e.g., 'e2 to e4' or 'knight f3')"
+                    }
+
+                    override fun onBeginningOfSpeech() {
+                        voiceStatusMessage = "Listening..."
+                    }
+
+                    override fun onRmsChanged(rmsdB: Float) {}
+
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        voiceStatusMessage = "Processing your move..."
+                        isListeningByVoice = false
+                    }
+
+                    override fun onError(error: Int) {
+                        isListeningByVoice = false
+                        val errorMessageStr = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
+                            SpeechRecognizer.ERROR_CLIENT -> "Speech client error"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Audio permission denied"
+                            SpeechRecognizer.ERROR_NETWORK -> "Network error"
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
+                            SpeechRecognizer.ERROR_NO_MATCH -> "Could not understand. Try saying 'e2 to e4'"
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice system busy"
+                            SpeechRecognizer.ERROR_SERVER -> "Voice server error"
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Speak sooner!"
+                            else -> "Voice input error ($error)"
+                        }
+                        voiceStatusMessage = errorMessageStr
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        isListeningByVoice = false
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        if (!matches.isNullOrEmpty()) {
+                            val spokenText = matches[0]
+                            recognizedVoiceText = spokenText
+                            processSpokenMove(spokenText)
+                        } else {
+                            voiceStatusMessage = "No speech detected. Try again!"
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        if (!matches.isNullOrEmpty()) {
+                            recognizedVoiceText = matches[0]
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                recognizer.startListening(intent)
+            } catch (e: Exception) {
+                isListeningByVoice = false
+                voiceStatusMessage = "Failed to start listening: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun stopListening() {
+        speechRecognizer?.stopListening()
+        isListeningByVoice = false
+        voiceStatusMessage = "Voice listening stopped."
+    }
+
+    fun clearVoiceMessage() {
+        voiceStatusMessage = "Tap the microphone to play with your voice!"
+        recognizedVoiceText = ""
+    }
+
+    fun processSpokenMove(text: String) {
+        val textLower = text.lowercase().trim()
+        
+        // 1. Check special command shortcuts
+        if (textLower.contains("undo") || textLower.contains("take back")) {
+            undo()
+            voiceStatusMessage = "Executed command: UNDO"
+            return
+        }
+        if (textLower.contains("resign") || textLower.contains("give up")) {
+            resign()
+            voiceStatusMessage = "Executed command: RESIGN"
+            return
+        }
+        if (textLower.contains("restart") || textLower.contains("reset") || textLower.contains("new game")) {
+            startNewGame(playerColor, difficulty)
+            voiceStatusMessage = "Executed command: RESTART GAME"
+            return
+        }
+
+        // 2. Normalize and look for coordinates
+        val normalized = normalizeSpokenText(text)
+        val coordinateRegex = "[a-h][1-8]".toRegex()
+        val coordinatesFound = coordinateRegex.findAll(normalized).map { it.value }.toList()
+
+        val legalMoves = chessEngine.getLegalMoves(currentGameState)
+
+        if (coordinatesFound.size >= 2) {
+            // Coordinate to Coordinate format (e.g. "e2e4")
+            val fromSquare = coordinatesFound[0]
+            val toSquare = coordinatesFound[1]
+            val uciMoveStr = fromSquare + toSquare
+
+            val matchedMove = legalMoves.firstOrNull { it.toUci().startsWith(uciMoveStr) }
+            if (matchedMove != null) {
+                if (matchedMove.promotion != null || isPawnPromotionPotential(matchedMove)) {
+                    // Promote to Queen automatically for speech shortcuts
+                    val promoMove = ChessMove(
+                        fromRow = matchedMove.fromRow,
+                        fromCol = matchedMove.fromCol,
+                        toRow = matchedMove.toRow,
+                        toCol = matchedMove.toCol,
+                        promotion = PieceType.QUEEN,
+                        isCastlingKing = matchedMove.isCastlingKing,
+                        isCastlingQueen = matchedMove.isCastlingQueen,
+                        isEnPassant = matchedMove.isEnPassant
+                    )
+                    executePlayerMove(promoMove)
+                    voiceStatusMessage = "Played: ${fromSquare.uppercase()} to ${toSquare.uppercase()} (Promoted to Queen)"
+                } else {
+                    executePlayerMove(matchedMove)
+                    voiceStatusMessage = "Played: ${fromSquare.uppercase()} to ${toSquare.uppercase()}"
+                }
+            } else {
+                voiceStatusMessage = "Move ${fromSquare.uppercase()} to ${toSquare.uppercase()} is not legal."
+            }
+        } else if (coordinatesFound.size == 1) {
+            // Single square specified (e.g. "e4" or "Knight f3")
+            val destSquare = coordinatesFound[0]
+            val pieceType = when {
+                textLower.contains("knight") || textLower.contains("night") -> PieceType.KNIGHT
+                textLower.contains("bishop") -> PieceType.BISHOP
+                textLower.contains("rook") || textLower.contains("castle") -> PieceType.ROOK
+                textLower.contains("queen") -> PieceType.QUEEN
+                textLower.contains("king") -> PieceType.KING
+                textLower.contains("pawn") -> PieceType.PAWN
+                else -> null
+            }
+
+            val matchingMoves = legalMoves.filter { move ->
+                val toSquare = "${('a' + move.toCol)}${8 - move.toRow}"
+                val correctDest = toSquare == destSquare
+                val correctPiece = if (pieceType != null) {
+                    val movingPiece = currentGameState.board[move.fromRow][move.fromCol]
+                    movingPiece?.type == pieceType
+                } else {
+                    true
+                }
+                correctDest && correctPiece
+            }
+
+            if (matchingMoves.size == 1) {
+                val matchedMove = matchingMoves[0]
+                if (matchedMove.promotion != null || isPawnPromotionPotential(matchedMove)) {
+                    val promoMove = ChessMove(
+                        fromRow = matchedMove.fromRow,
+                        fromCol = matchedMove.fromCol,
+                        toRow = matchedMove.toRow,
+                        toCol = matchedMove.toCol,
+                        promotion = PieceType.QUEEN,
+                        isCastlingKing = matchedMove.isCastlingKing,
+                        isCastlingQueen = matchedMove.isCastlingQueen,
+                        isEnPassant = matchedMove.isEnPassant
+                    )
+                    executePlayerMove(promoMove)
+                    voiceStatusMessage = "Played: ${matchedMove.toUci().substring(0,2).uppercase()} to ${destSquare.uppercase()} (Promoted to Queen)"
+                } else {
+                    executePlayerMove(matchedMove)
+                    voiceStatusMessage = "Played: ${matchedMove.toUci().substring(0,2).uppercase()} to ${destSquare.uppercase()}"
+                }
+            } else if (matchingMoves.size > 1) {
+                voiceStatusMessage = "Ambiguous move. Multiple pieces can move to ${destSquare.uppercase()}. Please specify start square, e.g. 'e2 to e4'."
+            } else {
+                voiceStatusMessage = "No legal move found to ${destSquare.uppercase()}."
+            }
+        } else {
+            voiceStatusMessage = "Could not recognize move '$text'. Say e.g. 'e2 to e4', 'Knight f3', or 'undo'."
+        }
+    }
+
+    private fun normalizeSpokenText(text: String): String {
+        var clean = text.lowercase()
+        
+        // Replace words with digits
+        clean = clean.replace("one", "1")
+        clean = clean.replace("two", "2")
+        clean = clean.replace("too", "2")
+        clean = clean.replace("to", " ") // remove 'to' as spacing
+        clean = clean.replace("through", " ")
+        clean = clean.replace("three", "3")
+        clean = clean.replace("four", "4")
+        clean = clean.replace("for", "4")
+        clean = clean.replace("five", "5")
+        clean = clean.replace("six", "6")
+        clean = clean.replace("seven", "7")
+        clean = clean.replace("eight", "8")
+        clean = clean.replace("ate", "8")
+        
+        // NATO phonetics
+        clean = clean.replace("alpha", "a")
+        clean = clean.replace("bravo", "b")
+        clean = clean.replace("charlie", "c")
+        clean = clean.replace("delta", "d")
+        clean = clean.replace("echo", "e")
+        clean = clean.replace("foxtrot", "f")
+        clean = clean.replace("golf", "g")
+        clean = clean.replace("hotel", "h")
+        
+        // Common misheard letters as separate words or letter sounds
+        clean = clean.replace("\\bsee\\b".toRegex(), "c")
+        clean = clean.replace("\\bsea\\b".toRegex(), "c")
+        clean = clean.replace("\\bbee\\b".toRegex(), "b")
+        clean = clean.replace("\\bbe\\b".toRegex(), "b")
+        clean = clean.replace("\\bthe\\b".toRegex(), "d")
+        clean = clean.replace("\\bhe\\b".toRegex(), "e")
+        clean = clean.replace("\\bex\\b".toRegex(), "f")
+        clean = clean.replace("\\bgee\\b".toRegex(), "g")
+        
+        // Remove spaces between letter a-h and number 1-8
+        val spacingRegex = "([a-h])\\s*([1-8])".toRegex()
+        clean = spacingRegex.replace(clean) { matchResult ->
+            matchResult.groupValues[1] + matchResult.groupValues[2]
+        }
+        
+        return clean
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        speechRecognizer?.destroy()
+        speechRecognizer = null
     }
 }
